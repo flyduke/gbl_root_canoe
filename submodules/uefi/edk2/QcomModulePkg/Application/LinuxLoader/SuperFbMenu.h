@@ -301,6 +301,16 @@ SfbLoadDriver (IN EFI_HANDLE Volume, IN CONST CHAR16 *Path);
 BOOLEAN
 SfbLaunchDefaultEntry (VOID);
 
+/*
+ * Launch the Normal Boot (Android / ABL_normal.efi) entry as a one-shot
+ * temporary boot without modifying the persisted default entry. Returns TRUE
+ * when a matching entry was found and attempted (does not return on success);
+ * returns FALSE when no matching entry exists so the caller falls back to the
+ * boot menu.
+ */
+BOOLEAN
+SfbLaunchNormalBootEntry (VOID);
+
 /* Fill in an entry describing PathOnVolume on Volume. */
 EFI_STATUS
 SfbMakeFileEntry (IN EFI_HANDLE        Volume,

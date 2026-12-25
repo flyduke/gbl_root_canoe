@@ -231,6 +231,13 @@ STATIC EFI_STATUS FastbootUsbDeviceStart (VOID)
   /* Start the usb device */
   Status = Fbd.UsbDeviceProtocol->StartEx (&DescSet);
   if (EFI_ERROR (Status)) {
+    if (Fbd.UsbDeviceProtocol->Stop != NULL) {
+      Fbd.UsbDeviceProtocol->Stop ();
+      gBS->Stall (200000);
+      Status = Fbd.UsbDeviceProtocol->StartEx (&DescSet);
+    }
+  }
+  if (EFI_ERROR (Status)) {
     DEBUG ((EFI_D_ERROR,
             "Error start the usb device, cannot enter fastboot mode\n"));
     return EFI_NOT_STARTED;

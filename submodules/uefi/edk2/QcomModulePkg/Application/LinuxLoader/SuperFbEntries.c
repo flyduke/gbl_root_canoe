@@ -1130,3 +1130,86 @@ SfbLaunchDefaultEntry (VOID)
   return HasDefault;
 }
 
+STATIC
+BOOLEAN
+SfbPathEndsWithAsciiCi (IN CONST CHAR16 *Path, IN CONST CHAR8 *Suffix)
+{
+  UINTN  PathLen;
+  UINTN  SuffixLen;
+  UINTN  Start;
+  UINTN  Index;
+
+  if (Path == NULL || Suffix == NULL) {
+    return FALSE;
+  }
+
+  PathLen = StrLen (Path);
+  SuffixLen = AsciiStrLen (Suffix);
+  if (SuffixLen == 0 || PathLen < SuffixLen) {
+    return FALSE;
+  }
+
+  Start = PathLen - SuffixLen;
+  if (Start > 0 && Path[Start - 1] != L'\\' && Path[Start - 1] != L'/') {
+    return FALSE;
+  }
+
+  for (Index = 0; Index < SuffixLen; Index++) {
+    CHAR16  A = Path[Start + Index];
+    CHAR16  B = (CHAR16)Suffix[Index];
+    if (A >= L'A' && A <= L'Z') {
+      A = (CHAR16)(A - L'A' + L'a');
+    }
+    if (B >= L'A' && B <= L'Z') {
+      B = (CHAR16)(B - L'A' + L'a');
+    }
+    if (A != B) {
+      return FALSE;
+    }
+  }
+
+  return TRUE;
+}
+
+BOOLEAN
+SfbLaunchNormalBootEntry (VOID)
+{
+  SFB_MENU_STATE  Menu;
+  UINTN           Index;
+  UINTN           Match = SFB_NO_INDEX;
+
+  SfbBuildMenu (&Menu);
+
+  /* Prefer exact filename match for ABL_normal.efi regardless of label text. */
+  for (Index = 0; Index < Menu.Count; Index++) {
+    if (Menu.Entry[Index].Kind == SfbEntryEfiFile &&
+        SfbPathEndsWithAsciiCi (Menu.Entry[Index].Path, "ABL_normal.efi")) {
+      Match = Index;
+      break;
+    }
+  }
+
+  /* Fallback to standard BOOTENTRIES label "Normal Boot". */
+  if (Match == SFB_NO_INDEX) {
+    for (Index = 0; Index < Menu.Count; Index++) {
+      if (Menu.Entry[Index].Kind == SfbEntryEfiFile &&
+          StrCmp (Menu.Entry[Index].Desc, L"Normal Boot") == 0) {
+        Match = Index;
+        break;
+      }
+    }
+  }
+
+  if (Match != SFB_NO_INDEX) {
+    DEBUG ((EFI_D_INFO, "SFB: one-shot launching normal boot '%s' (%s)\n",
+            Menu.Entry[Match].Desc, Menu.Entry[Match].Path));
+    /* Temporary = TRUE preserves the persisted default entry (e.g. macOS 27.3). */
+    SfbLaunchEntry (&Menu.Entry[Match], TRUE, FALSE);
+  } else {
+    DEBUG ((EFI_D_ERROR, "SFB: one-shot normal boot entry (ABL_normal.efi) not found\n"));
+  }
+
+  SfbFreeMenu (&Menu);
+  return (BOOLEAN)(Match != SFB_NO_INDEX);
+}
+

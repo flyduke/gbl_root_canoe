@@ -227,18 +227,52 @@ LinuxLoaderEntry (IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *SystemTable)
   }
 
   {
-    UINT8  MenuRequested;
+    UINT8   MenuRequested = 0;
+    BOOLEAN AutoFastboot = FALSE;
+    BOOLEAN AutoAndroid = FALSE;
 
     /*
-     * Scan for Volume Up held at power-on FIRST, before any other init disturbs
-     * the console input. WaitForVolumeUpKey flushes stale input and then waits
-     * for a genuine Volume Up press, skipping every other key (notably the
-     * power key used to switch the device on) rather than being fooled by it.
-     * Volume Up (the official recovery key slot) opens the boot menu; no Volume
-     * Up within the window launches the saved default entry.
+     * One-shot software triggers (OPD2515):
+     * - ResetReason == 0x3d (sdam@7148 bits[7:1] = 0x3d, raw 0x7a):
+     *     clear immediately and jump directly to GBL Fastboot without
+     *     waiting for Volume Up or running/altering the default boot entry.
+     * - ResetReason == 0x3e (sdam@7148 bits[7:1] = 0x3e, raw 0x7c):
+     *     clear immediately and one-shot launch Normal Boot (ABL_normal.efi)
+     *     with Temporary=TRUE so the saved default (e.g. macOS 27.3) is
+     *     preserved for subsequent reboots.
      */
-    MenuRequested = WaitForVolumeUpKey (1000);
-    DEBUG ((EFI_D_INFO, "SFB: power-on volume-up detected=%u\n", MenuRequested));
+    {
+      EFI_RESETREASON_PROTOCOL *RstIf = NULL;
+      UINT32 ResetReason = 0;
+      if (!EFI_ERROR (gBS->LocateProtocol (&gEfiResetReasonProtocolGuid, NULL,
+                                           (VOID **)&RstIf)) &&
+          RstIf != NULL &&
+          RstIf->Revision >= EFI_RESETREASON_PROTOCOL_REVISION &&
+          !EFI_ERROR (RstIf->GetResetReason (RstIf, &ResetReason, NULL, NULL))) {
+        if (ResetReason == 0x3d) {
+          (VOID)RstIf->ClearResetReason (RstIf);
+          AutoFastboot = TRUE;
+          DEBUG ((EFI_D_INFO, "SFB: one-shot reset_reason=0x3d -> direct fastboot\n"));
+        } else if (ResetReason == 0x3e) {
+          (VOID)RstIf->ClearResetReason (RstIf);
+          AutoAndroid = TRUE;
+          DEBUG ((EFI_D_INFO, "SFB: one-shot reset_reason=0x3e -> normal boot (Android)\n"));
+        }
+      }
+    }
+
+    if (!AutoFastboot && !AutoAndroid) {
+      /*
+       * Scan for Volume Up held at power-on FIRST, before any other init disturbs
+       * the console input. WaitForVolumeUpKey flushes stale input and then waits
+       * for a genuine Volume Up press, skipping every other key (notably the
+       * power key used to switch the device on) rather than being fooled by it.
+       * Volume Up (the official recovery key slot) opens the boot menu; no Volume
+       * Up within the window launches the saved default entry.
+       */
+      MenuRequested = WaitForVolumeUpKey (1000);
+      DEBUG ((EFI_D_INFO, "SFB: power-on volume-up detected=%u\n", MenuRequested));
+    }
 
     /*
      * Now bring up the embedded FAT/USB stack so both the default entry and the
@@ -250,27 +284,35 @@ LinuxLoaderEntry (IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *SystemTable)
       DEBUG ((EFI_D_ERROR, "Unable to start the FAT stack: %r\n", Status));
     }
 
-    if (!MenuRequested) {
-      /* No menu key: boot the saved default. This does not return on success;
-       * it only comes back if there is no saved default or the launch failed,
-       * in which case the menu is shown so the user is never stranded. */
-      SfbLaunchDefaultEntry ();
-    }
+    if (AutoFastboot) {
+      SfbShowFastbootMode ();
+    } else {
+      if (AutoAndroid) {
+        /* One-shot boot into Android (ABL_normal.efi) without altering default.
+         * Only returns if not found or launch failed -> drops into boot menu. */
+        SfbLaunchNormalBootEntry ();
+      } else if (!MenuRequested) {
+        /* No menu key: boot the saved default. This does not return on success;
+         * it only comes back if there is no saved default or the launch failed,
+         * in which case the menu is shown so the user is never stranded. */
+        SfbLaunchDefaultEntry ();
+      }
 
-    /*
-     * Reached here because the menu was requested, or there was no default to
-     * boot. Announce it and hold briefly so a still-held volume key is released
-     * before the menu takes input, then run the menu. It only returns TRUE when
-     * the user picked fastboot.
-     */
-    SfbShowEnteringMenu ();
-    if (!SfbRunBootMenu ()) {
-      Status = EFI_SUCCESS;
-      goto stack_guard_update_default;
-    }
+      /*
+       * Reached here because the menu was requested, or there was no default to
+       * boot. Announce it and hold briefly so a still-held volume key is released
+       * before the menu takes input, then run the menu. It only returns TRUE when
+       * the user picked fastboot.
+       */
+      SfbShowEnteringMenu ();
+      if (!SfbRunBootMenu ()) {
+        Status = EFI_SUCCESS;
+        goto stack_guard_update_default;
+      }
 
-    SfbShowFastbootMode ();
-    DEBUG ((EFI_D_INFO, "Boot menu requested fastboot\n"));
+      SfbShowFastbootMode ();
+      DEBUG ((EFI_D_INFO, "Boot menu requested fastboot\n"));
+    }
   }
 
 #ifdef AUTO_VIRT_ABL
