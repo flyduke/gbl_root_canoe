@@ -1,0 +1,30 @@
+name: BDS-only
+on:
+  workflow_dispatch:
+
+jobs:
+  bds:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang llvm lld gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu libc6-dev-arm64-cross \
+            uuid-dev liblzma-dev nasm bison flex python3 python3-pip python3-setuptools \
+            build-essential zlib1g-dev libssl-dev
+
+      - name: Build BDS.efi
+        run: |
+          cd submodules/uefi
+          make build
+          ls -la build/BDS.efi
+
+      - name: Upload BDS.efi
+        uses: actions/upload-artifact@v4
+        with:
+          name: BDS-efi
+          path: submodules/uefi/build/BDS.efi
+          retention-days: 7
