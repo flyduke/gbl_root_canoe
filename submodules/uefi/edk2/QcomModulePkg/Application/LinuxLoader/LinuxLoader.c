@@ -178,6 +178,157 @@ WaitForVolumeUpKey (IN UINT32 TimeoutMs)
   return ScanPendingVolumeUp ();
 }
 
+STATIC CHAR8
+LowerAscii (IN CHAR8 C)
+{
+  if (C >= 'A' && C <= 'Z') {
+    return (CHAR8)(C + ('a' - 'A'));
+  }
+  return C;
+}
+
+STATIC BOOLEAN
+PrefixEqCi (IN CONST CHAR8 *Str, IN CONST CHAR8 *Prefix)
+{
+  while (*Prefix != '\0') {
+    if (*Str == '\0' || LowerAscii (*Str) != LowerAscii (*Prefix)) {
+      return FALSE;
+    }
+    Str++;
+    Prefix++;
+  }
+  return TRUE;
+}
+
+STATIC BOOLEAN
+PathHasAsciiCi (IN CONST CHAR16 *Path, IN CONST CHAR8 *Needle)
+{
+  UINTN  i;
+  UINTN  j;
+
+  if (Path == NULL || Needle == NULL || Needle[0] == '\0') {
+    return FALSE;
+  }
+
+  for (i = 0; Path[i] != L'\0'; i++) {
+    for (j = 0; Needle[j] != '\0'; j++) {
+      if (Path[i + j] == L'\0' ||
+          LowerAscii ((CHAR8)Path[i + j]) != LowerAscii (Needle[j])) {
+        break;
+      }
+    }
+    if (Needle[j] == '\0') {
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+/*
+ * One-shot software boot trigger via \SFBTRIG.TXT in the root of any writable
+ * FAT32 boot volume (written from Android root by mounting unixnu_esp).
+ * The file is deleted before executing, so it never repeats.
+ * Commands:
+ *   MENU   -> enter interactive Boot Menu
+ *   MACOS  -> boot *UniXNU.efi and persist it as default via BDS native save
+ *   NORMAL -> boot *ABL_normal.efi and persist it as default via BDS native save
+ * Returns TRUE if interactive Boot Menu was requested.
+ */
+STATIC BOOLEAN
+RunBootTriggerFile (VOID)
+{
+  EFI_HANDLE  *Volumes = NULL;
+  UINTN       VolumeCount = 0;
+  UINTN       Index;
+  CHAR8       Buf[256];
+  UINTN       Len = 0;
+  BOOLEAN     Found = FALSE;
+  UINTN       P = 0;
+
+  ZeroMem (Buf, sizeof (Buf));
+
+  if (EFI_ERROR (SfbLocateVolumes (&Volumes, &VolumeCount))) {
+    return FALSE;
+  }
+
+  for (Index = 0; Index < VolumeCount && !Found; Index++) {
+    EFI_FILE_PROTOCOL  *Root = NULL;
+    EFI_FILE_PROTOCOL  *File = NULL;
+    EFI_STATUS         Status;
+
+    if (EFI_ERROR (SfbOpenVolumeRoot (Volumes[Index], &Root)) || Root == NULL) {
+      continue;
+    }
+
+    Status = Root->Open (Root, &File, L"\\SFBTRIG.TXT",
+                         EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0);
+    if (!EFI_ERROR (Status) && File != NULL) {
+      Len = sizeof (Buf) - 1;
+      if (EFI_ERROR (File->Read (File, &Len, Buf))) {
+        Len = 0;
+      }
+      File->Close (File);
+
+      if (!EFI_ERROR (Root->Open (Root, &File, L"\\SFBTRIG.TXT",
+                                 EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0)) &&
+          File != NULL) {
+        File->Delete (File);
+      }
+      Root->Close (Root);
+      Found = TRUE;
+      break;
+    }
+
+    Root->Close (Root);
+  }
+
+  FreePool (Volumes);
+
+  if (!Found) {
+    return FALSE;
+  }
+
+  Buf[sizeof (Buf) - 1] = '\0';
+  while (P < Len &&
+         (Buf[P] == ' ' || Buf[P] == '\t' || Buf[P] == '\r' || Buf[P] == '\n')) {
+    P++;
+  }
+
+  DEBUG ((EFI_D_INFO, "SFB: boot trigger file command: '%a'\n", &Buf[P]));
+
+  if (PrefixEqCi (&Buf[P], "MACOS") || PrefixEqCi (&Buf[P], "NORMAL")) {
+    SFB_MENU_STATE  Menu;
+    UINTN           MIndex;
+    SFB_BOOT_ENTRY  *Target = NULL;
+
+    SfbBuildMenu (&Menu);
+    for (MIndex = 0; MIndex < Menu.Count; MIndex++) {
+      SFB_BOOT_ENTRY  *E = &Menu.Entry[MIndex];
+      if (E->Kind != SfbEntryEfiFile) {
+        continue;
+      }
+      if (PrefixEqCi (&Buf[P], "MACOS") &&
+          PathHasAsciiCi (E->Path, "UniXNU.efi")) {
+        Target = E;
+        break;
+      }
+      if (PrefixEqCi (&Buf[P], "NORMAL") &&
+          PathHasAsciiCi (E->Path, "ABL_normal.efi")) {
+        Target = E;
+        break;
+      }
+    }
+
+    if (Target != NULL) {
+      SfbLaunchEntry (Target, FALSE, TRUE);
+    }
+    SfbFreeMenu (&Menu);
+    return FALSE;
+  }
+
+  return TRUE;
+}
+
 EFI_STATUS EFIAPI  __attribute__ ( (no_sanitize ("safe-stack")))
 LinuxLoaderEntry (IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *SystemTable)
 {
@@ -278,6 +429,10 @@ LinuxLoaderEntry (IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *SystemTable)
     if (EFI_ERROR (Status)) {
       /* Not fatal: the menu still offers fastboot and the program selector. */
       DEBUG ((EFI_D_ERROR, "Unable to start the FAT stack: %r\n", Status));
+    }
+
+    if (!AutoFastboot && !AutoAndroid && RunBootTriggerFile ()) {
+      MenuRequested = 1;
     }
 
     if (!AutoFastboot && !AutoAndroid && !MenuRequested) {
