@@ -104,6 +104,31 @@
  * @return TRUE(1)     检测到音量上键
  * @return FALSE(0)    超时未检测到
  */
+/*
+ * Non-destructively drain queued keystrokes looking for Volume Up (SCAN_UP).
+ * Unlike ConIn->Reset(), this NEVER discards a Volume Up press that already
+ * arrived in the input queue before LinuxLoader ran, and also removes stale
+ * power-key events so they cannot mask a later press.
+ */
+STATIC UINT8
+ScanPendingVolumeUp (VOID)
+{
+  EFI_INPUT_KEY  Key;
+  UINT8          Found = 0;
+  UINTN          Guard = 0;
+
+  while (Guard++ < 64) {
+    if (EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
+      break;
+    }
+    if (Key.ScanCode == SCAN_UP) {
+      Found = 1;
+      break;
+    }
+  }
+  return Found;
+}
+
 STATIC UINT8
 WaitForVolumeUpKey (IN UINT32 TimeoutMs)
 {
@@ -111,75 +136,46 @@ WaitForVolumeUpKey (IN UINT32 TimeoutMs)
   EFI_EVENT     TimerEvent;
   EFI_EVENT     WaitList[2];
   UINTN         EventIndex;
-  EFI_INPUT_KEY Key;
-  UINT8         KeyDetected = 0;
+  UINTN         Ticks;
+  UINTN         TotalTicks;
 
-  /* 先清空输入缓冲区 */
-  gST->ConIn->Reset (gST->ConIn, FALSE);
-
-  /* 创建定时器事件 */
-  Status = gBS->CreateEvent (
-                  EVT_TIMER,
-                  TPL_CALLBACK,
-                  NULL,
-                  NULL,
-                  &TimerEvent
-                  );
-  if (EFI_ERROR (Status)) {
-    DEBUG ((EFI_D_ERROR, "CreateEvent Timer failed: %r\n", Status));
-    return FALSE;
+  /* 1. Immediately check keys already buffered before BDS started (no Reset!). */
+  if (ScanPendingVolumeUp ()) {
+    return 1;
   }
 
-  /* 设置定时器：一次性触发，单位为 100ns */
-  Status = gBS->SetTimer (
-                  TimerEvent,
-                  TimerRelative,
-                  (UINT64)TimeoutMs * 10000   /* ms -> 100ns */
-                  );
+  /* 2. Poll every 50 ms as well as waking on key events, for the whole window. */
+  TotalTicks = (TimeoutMs + 49) / 50;
+  Status = gBS->CreateEvent (EVT_TIMER, TPL_CALLBACK, NULL, NULL, &TimerEvent);
   if (EFI_ERROR (Status)) {
-    DEBUG ((EFI_D_ERROR, "SetTimer failed: %r\n", Status));
+    return ScanPendingVolumeUp ();
+  }
+
+  Status = gBS->SetTimer (TimerEvent, TimerPeriodic, (UINT64)50 * 10000);
+  if (EFI_ERROR (Status)) {
     gBS->CloseEvent (TimerEvent);
-    return FALSE;
+    return ScanPendingVolumeUp ();
   }
 
-  /* 等待事件列表：按键事件 或 定时器超时 */
   WaitList[0] = gST->ConIn->WaitForKey;
   WaitList[1] = TimerEvent;
 
-  while (TRUE) {
+  for (Ticks = 0; Ticks < TotalTicks; Ticks++) {
     Status = gBS->WaitForEvent (2, WaitList, &EventIndex);
     if (EFI_ERROR (Status)) {
-      DEBUG ((EFI_D_ERROR, "WaitForEvent failed: %r\n", Status));
-      break;
+      gBS->Stall (50000);
     }
-
-    if (EventIndex == 0) {
-      /* 按键事件触发 */
-      Status = gST->ConIn->ReadKeyStroke (gST->ConIn, &Key);
-      if (!EFI_ERROR (Status)) {
-        DEBUG ((EFI_D_INFO, "Key detected: ScanCode=0x%x, UnicodeChar=0x%x\n",
-                Key.ScanCode, Key.UnicodeChar));
-
-        if (Key.ScanCode == SCAN_UP) { /* recovery / boot menu key */
-          /* 检测到音量上键 */
-          KeyDetected = 1;
-          break;
-        }
-        /* 不是目标按键（电源键/音量下键等），忽略并继续等待 */
-        DEBUG ((EFI_D_INFO, "Not volume up key, continue waiting...\n"));
-      }
-    } else {
-      /* 定时器超时 */
-      DEBUG ((EFI_D_INFO, "Timeout: %d ms expired, no volume up key\n",
-              TimeoutMs));
-      break;
+    if (ScanPendingVolumeUp ()) {
+      DEBUG ((EFI_D_INFO, "SFB: volume-up detected by polling at tick %u\n", (UINT32)Ticks));
+      gBS->SetTimer (TimerEvent, TimerCancel, 0);
+      gBS->CloseEvent (TimerEvent);
+      return 1;
     }
   }
 
-  /* 清理定时器事件 */
+  gBS->SetTimer (TimerEvent, TimerCancel, 0);
   gBS->CloseEvent (TimerEvent);
-
-  return KeyDetected;
+  return ScanPendingVolumeUp ();
 }
 
 EFI_STATUS EFIAPI  __attribute__ ( (no_sanitize ("safe-stack")))
@@ -270,7 +266,7 @@ LinuxLoaderEntry (IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *SystemTable)
        * Volume Up (the official recovery key slot) opens the boot menu; no Volume
        * Up within the window launches the saved default entry.
        */
-      MenuRequested = WaitForVolumeUpKey (1000);
+      MenuRequested = WaitForVolumeUpKey (2000);
       DEBUG ((EFI_D_INFO, "SFB: power-on volume-up detected=%u\n", MenuRequested));
     }
 
@@ -282,6 +278,12 @@ LinuxLoaderEntry (IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *SystemTable)
     if (EFI_ERROR (Status)) {
       /* Not fatal: the menu still offers fastboot and the program selector. */
       DEBUG ((EFI_D_ERROR, "Unable to start the FAT stack: %r\n", Status));
+    }
+
+    if (!AutoFastboot && !AutoAndroid && !MenuRequested) {
+      /* Last-chance non-blocking check after ConnectController in SfbStartFatStack
+       * has brought up all console/keypad drivers. */
+      MenuRequested = ScanPendingVolumeUp ();
     }
 
     if (AutoFastboot) {
